@@ -14,11 +14,21 @@ load_dotenv()
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
+MAX_HISTORY_MESSAGES = 12  # Keep system prompt + last 12 messages to manage context window
 
-# Point directly to the server script and use the same Python environment (.venv)
 SERVER_SCRIPT = str(Path(__file__).parent.parent / "server" / "oda_mock_server.py")
 
 llm = OpenAI(base_url=OLLAMA_BASE_URL, api_key="ollama")
+
+def trim_messages(messages: list) -> list:
+    """Keep the system prompt and only the most recent messages to avoid overflowing the context window."""
+    if len(messages) <= MAX_HISTORY_MESSAGES + 1:
+        return messages
+    trimmed = [messages[0]] + messages[-MAX_HISTORY_MESSAGES:]
+    # Ensure we don't start the history slice on an orphaned 'tool' message
+    while len(trimmed) > 1 and isinstance(trimmed[1], dict) and trimmed[1].get("role") == "tool":
+        trimmed.pop(1)
+    return trimmed
 
 async def run_chat():
     server_params = StdioServerParameters(
@@ -30,7 +40,6 @@ async def run_chat():
         async with ClientSession(read, write) as session:
             await session.initialize()
 
-            # Fetch tools from the MCP server
             mcp_tools = await session.list_tools()
             tools = [
                 {
@@ -50,7 +59,6 @@ async def run_chat():
 
             print("Oda Agent is ready! Type 'exit' to quit.\n")
 
-            # Outer loop: Interactive chat in the terminal
             while True:
                 user_message = input("You: ")
                 if user_message.strip().lower() in ["exit", "quit"]:
@@ -61,8 +69,8 @@ async def run_chat():
                     continue
 
                 messages.append({"role": "user", "content": user_message})
+                messages = trim_messages(messages)
 
-                # Inner loop: Let the agent call MCP tools (max 8 steps to prevent infinite loops)
                 steps = 0
                 while steps < 8:
                     steps += 1
@@ -73,7 +81,6 @@ async def run_chat():
                     )
                     msg = response.choices[0].message
 
-                    # Ignore empty responses from Ollama and keep looping
                     if not msg.tool_calls and not msg.content:
                         continue
 
@@ -94,3 +101,24 @@ async def run_chat():
                             if confirm.strip().lower() != "y":
                                 response_text = "Checkout was cancelled by the user. Do not retry checkout unless asked again."
                                 print(f"  [MCP Blocked]  {response_text}")
+                                messages.append({
+                                    "role": "tool",
+                                    "tool_call_id": tool_call.id,
+                                    "content": response_text,
+                                })
+                                continue
+
+                        result = await session.call_tool(name, arguments=args)
+                        response_text = result.content[0].text if result.content else "No results found."
+                        print(f"  [MCP Response] {response_text}")
+
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": tool_call.id,
+                            "content": response_text,
+                        })
+                else:
+                    print("\nAgent:\nStopped after reaching maximum tool steps (8). Let me know how you want to proceed.\n")
+
+if __name__ == "__main__":
+    asyncio.run(run_chat())
