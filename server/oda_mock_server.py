@@ -40,6 +40,14 @@ def add_to_cart(product_id: str, quantity: int = 1) -> str:
         return f"No product found with ID {product_id}. Search for the product first to find the correct ID."
     
     cart = load_json(CART_FILE, [])
+    existing_item = next((item for item in cart if item["id"] == product_id), None)
+    
+    if existing_item:
+        existing_item["quantity"] += quantity
+        existing_item["subtotal"] = round(product["price"] * existing_item["quantity"], 2)
+        save_json(CART_FILE, cart)
+        return f"Updated {product['name']} in cart (now {existing_item['quantity']}x, subtotal {existing_item['subtotal']} NOK)."
+    
     cart.append({
         "id": product["id"],
         "product": product["name"],
@@ -64,7 +72,7 @@ def checkout() -> str:
         return "The shopping cart is empty. Add items before checking out."
     
     total = round(sum(item["subtotal"] for item in cart), 2)
-    item_count = sum(item["quantity"] for item in cart)
+    items_summary = ", ".join(f"{item['quantity']}x {item['product']}" for item in cart)
     
     # Save completed order to persistent purchase history
     orders = load_json(ORDERS_FILE, [])
@@ -77,7 +85,7 @@ def checkout() -> str:
     
     # Clear the persistent cart
     save_json(CART_FILE, [])
-    return f"Order confirmed! Paid {total} NOK for {item_count} item(s). Order saved to history and cart is now empty."
+    return f"Order confirmed! Paid {total} NOK for: {items_summary}. Order saved to history and cart is now empty."
 
 @mcp.tool()
 def get_purchase_history() -> str:

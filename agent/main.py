@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import sys
+from contextlib import AsyncExitStack
 from pathlib import Path
 from dotenv import load_dotenv
 from openai import OpenAI
@@ -14,111 +15,118 @@ load_dotenv()
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
-MAX_HISTORY_MESSAGES = 12  # Keep system prompt + last 12 messages to manage context window
+MAX_HISTORY_MESSAGES = 12
 
-SERVER_SCRIPT = str(Path(__file__).parent.parent / "server" / "oda_mock_server.py")
+SERVER_DIR = Path(__file__).parent.parent / "server"
+MCP_SERVERS = {
+    "oda": str(SERVER_DIR / "oda_mock_server.py"),
+    "pantry": str(SERVER_DIR / "pantry_server.py"),
+}
 
 llm = OpenAI(base_url=OLLAMA_BASE_URL, api_key="ollama")
 
 def trim_messages(messages: list) -> list:
-    """Keep the system prompt and only the most recent messages to avoid overflowing the context window."""
     if len(messages) <= MAX_HISTORY_MESSAGES + 1:
         return messages
     trimmed = [messages[0]] + messages[-MAX_HISTORY_MESSAGES:]
-    # Ensure we don't start the history slice on an orphaned 'tool' message
     while len(trimmed) > 1 and isinstance(trimmed[1], dict) and trimmed[1].get("role") == "tool":
         trimmed.pop(1)
     return trimmed
 
 async def run_chat():
-    server_params = StdioServerParameters(
-        command=sys.executable,
-        args=[SERVER_SCRIPT],
-    )
+    async with AsyncExitStack() as stack:
+        tools = []
+        tool_to_session = {}
 
-    async with stdio_client(server_params) as (read, write):
-        async with ClientSession(read, write) as session:
+        # Start and connect to all MCP servers
+        for server_name, script_path in MCP_SERVERS.items():
+            params = StdioServerParameters(command=sys.executable, args=[script_path])
+            read, write = await stack.enter_async_context(stdio_client(params))
+            session = await stack.enter_async_context(ClientSession(read, write))
             await session.initialize()
 
             mcp_tools = await session.list_tools()
-            tools = [
-                {
+            for t in mcp_tools.tools:
+                tool_to_session[t.name] = (server_name, session)
+                tools.append({
                     "type": "function",
                     "function": {
                         "name": t.name,
                         "description": t.description,
                         "parameters": t.input_schema,
                     },
-                }
-                for t in mcp_tools.tools
-            ]
+                })
 
-            messages = [
-                {"role": "system", "content": SYSTEM_PROMPT},
-            ]
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+        ]
 
-            print("Oda Agent is ready! Type 'exit' to quit.\n")
+        print(f"Connected to {len(MCP_SERVERS)} MCP servers ({', '.join(MCP_SERVERS.keys())}).")
+        print("Oda Agent is ready! Type 'exit' to quit.\n")
 
-            while True:
-                user_message = input("You: ")
-                if user_message.strip().lower() in ["exit", "quit"]:
-                    print("Goodbye!")
-                    break
+        while True:
+            user_message = input("You: ")
+            if user_message.strip().lower() in ["exit", "quit"]:
+                print("Goodbye!")
+                break
 
-                if not user_message.strip():
+            if not user_message.strip():
+                continue
+
+            messages.append({"role": "user", "content": user_message})
+            messages = trim_messages(messages)
+
+            steps = 0
+            while steps < 8:
+                steps += 1
+                response = llm.chat.completions.create(
+                    model=OLLAMA_MODEL,
+                    messages=messages,
+                    tools=tools,
+                    temperature=0.1,
+                )
+                msg = response.choices[0].message
+
+                if not msg.tool_calls and not msg.content:
                     continue
 
-                messages.append({"role": "user", "content": user_message})
-                messages = trim_messages(messages)
+                messages.append(msg)
 
-                steps = 0
-                while steps < 8:
-                    steps += 1
-                    response = llm.chat.completions.create(
-                        model=OLLAMA_MODEL,
-                        messages=messages,
-                        tools=tools,
-                    )
-                    msg = response.choices[0].message
+                if not msg.tool_calls:
+                    print(f"\nAgent:\n{msg.content}\n")
+                    break
 
-                    if not msg.tool_calls and not msg.content:
+                for tool_call in msg.tool_calls:
+                    name = tool_call.function.name
+                    args = json.loads(tool_call.function.arguments)
+
+                    if name not in tool_to_session:
+                        response_text = f"Error: Unknown tool '{name}'."
+                        messages.append({"role": "tool", "tool_call_id": tool_call.id, "content": response_text})
                         continue
 
-                    messages.append(msg)
+                    server_name, target_session = tool_to_session[name]
+                    print(f"  [MCP -> {server_name}] {name}({args})")
 
-                    if not msg.tool_calls:
-                        print(f"\nAgent:\n{msg.content}\n")
-                        break
+                    if name == "checkout":
+                        confirm = input("  ⚠️  Approve checkout and payment? [y/n]: ")
+                        if confirm.strip().lower() != "y":
+                            response_text = "Checkout was cancelled by the user. Do not retry checkout unless asked again."
+                            print(f"  [MCP Blocked]  {response_text}")
+                            messages.append({"role": "tool", "tool_call_id": tool_call.id, "content": response_text})
+                            continue
 
-                    for tool_call in msg.tool_calls:
-                        name = tool_call.function.name
-                        args = json.loads(tool_call.function.arguments)
-                        print(f"  [MCP Tool]     {name}({args})")
+                    result = await target_session.call_tool(name, arguments=args)
+                    response_text = result.content[0].text if result.content else "No results found."
+                    print(f"  [MCP <- {server_name}] {response_text}")
 
-                        # Human-in-the-Loop guardrail for critical actions
-                        if name == "checkout":
-                            confirm = input("  ⚠️  Approve checkout and payment? [y/n]: ")
-                            if confirm.strip().lower() != "y":
-                                response_text = "Checkout was cancelled by the user. Do not retry checkout unless asked again."
-                                print(f"  [MCP Blocked]  {response_text}")
-                                messages.append({
-                                    "role": "tool",
-                                    "tool_call_id": tool_call.id,
-                                    "content": response_text,
-                                })
-                                continue
-
-                        result = await session.call_tool(name, arguments=args)
-                        response_text = result.content[0].text if result.content else "No results found."
-                        print(f"  [MCP Response] {response_text}")
-
-                        messages.append({
-                            "role": "tool",
-                            "tool_call_id": tool_call.id,
-                            "content": response_text,
-                        })
-                else:
-                    print("\nAgent:\nStopped after reaching maximum tool steps (8). Let me know how you want to proceed.\n")
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tool_call.id,
+                        "content": response_text,
+                    })
+            else:
+                print("\nAgent:\nStopped after reaching maximum tool steps (8). Let me know how you want to proceed.\n")
 
 if __name__ == "__main__":
     asyncio.run(run_chat())
