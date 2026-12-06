@@ -5,7 +5,7 @@ import sys
 from contextlib import AsyncExitStack
 from pathlib import Path
 from dotenv import load_dotenv
-from openai import OpenAI
+from openai import OpenAI, APITimeoutError
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
@@ -23,15 +23,18 @@ MCP_SERVERS = {
     "pantry": str(SERVER_DIR / "pantry_server.py"),
 }
 
-llm = OpenAI(base_url=OLLAMA_BASE_URL, api_key="ollama")
+llm = OpenAI(base_url=OLLAMA_BASE_URL, api_key="ollama", timeout=60.0)
+
 
 def trim_messages(messages: list) -> list:
+    """Keep the system prompt and only the most recent messages to avoid overflowing the context window."""
     if len(messages) <= MAX_HISTORY_MESSAGES + 1:
         return messages
     trimmed = [messages[0]] + messages[-MAX_HISTORY_MESSAGES:]
     while len(trimmed) > 1 and isinstance(trimmed[1], dict) and trimmed[1].get("role") == "tool":
         trimmed.pop(1)
     return trimmed
+
 
 async def run_chat():
     async with AsyncExitStack() as stack:
@@ -79,12 +82,18 @@ async def run_chat():
             steps = 0
             while steps < 8:
                 steps += 1
-                response = llm.chat.completions.create(
-                    model=OLLAMA_MODEL,
-                    messages=messages,
-                    tools=tools,
-                    temperature=0.1,
-                )
+                print(f"  [Thinking... step {steps}/8]")
+                try:
+                    response = llm.chat.completions.create(
+                        model=OLLAMA_MODEL,
+                        messages=messages,
+                        tools=tools,
+                        temperature=0.1,
+                    )
+                except APITimeoutError:
+                    print("\nAgent:\nOllama timed out after 60 seconds. Check that Ollama is running and try again.\n")
+                    break
+
                 msg = response.choices[0].message
 
                 if not msg.tool_calls and not msg.content:
@@ -97,6 +106,9 @@ async def run_chat():
                     break
 
                 for tool_call in msg.tool_calls:
+                    if tool_call.type != "function":
+                        continue
+
                     name = tool_call.function.name
                     args = json.loads(tool_call.function.arguments)
 
@@ -108,6 +120,7 @@ async def run_chat():
                     server_name, target_session = tool_to_session[name]
                     print(f"  [MCP -> {server_name}] {name}({args})")
 
+                    # Human-in-the-Loop guardrail for critical actions
                     if name == "checkout":
                         confirm = input("  ⚠️  Approve checkout and payment? [y/n]: ")
                         if confirm.strip().lower() != "y":
@@ -127,6 +140,7 @@ async def run_chat():
                     })
             else:
                 print("\nAgent:\nStopped after reaching maximum tool steps (8). Let me know how you want to proceed.\n")
+
 
 if __name__ == "__main__":
     asyncio.run(run_chat())

@@ -9,6 +9,7 @@ DATA_DIR = Path(__file__).parent.parent / "data"
 PRODUCTS_FILE = DATA_DIR / "products.json"
 CART_FILE = DATA_DIR / "cart.json"
 ORDERS_FILE = DATA_DIR / "orders.json"
+RULES_FILE = DATA_DIR / "rules.json"
 
 def load_json(path: Path, default):
     if not path.exists():
@@ -22,8 +23,24 @@ def save_json(path: Path, data):
         json.dump(data, f, indent=2, ensure_ascii=False)
 
 @mcp.tool()
+def set_shopping_rules(max_budget_nok: float | None = None, avoid_allergens: list[str] | None = None) -> str:
+    """Set hard shopping constraints for budget (in NOK) and allergens to avoid (e.g., ['milk', 'gluten', 'eggs']). Pass None or empty list to clear."""
+    rules = {
+        "max_budget_nok": max_budget_nok,
+        "avoid_allergens": [a.lower().strip() for a in (avoid_allergens or [])]
+    }
+    save_json(RULES_FILE, rules)
+    return f"Shopping rules updated: max_budget={rules['max_budget_nok']} NOK, avoid_allergens={rules['avoid_allergens']}."
+
+@mcp.tool()
+def get_shopping_rules() -> str:
+    """Check the current active budget limit and allergen restrictions."""
+    rules = load_json(RULES_FILE, {"max_budget_nok": None, "avoid_allergens": []})
+    return json.dumps(rules)
+
+@mcp.tool()
 def search_products(query: str) -> str:
-    """Search for a single grocery item by keyword (e.g., 'milk', 'eggs', 'flour', 'butter'). Search one ingredient at a time."""
+    """Search for a single grocery item by keyword (e.g., 'milk', 'eggs', 'flour', 'butter'). Returns price and allergens."""
     products = load_json(PRODUCTS_FILE, [])
     query = query.lower()
     matches = [p for p in products if query in p["name"].lower() or query in p["category"].lower()]
@@ -33,15 +50,31 @@ def search_products(query: str) -> str:
 
 @mcp.tool()
 def add_to_cart(product_id: str, quantity: int = 1) -> str:
-    """Add a product to the persistent shopping cart using its product_id."""
+    """Add a product to the persistent shopping cart using its product_id. Enforces active allergen and budget rules."""
     products = load_json(PRODUCTS_FILE, [])
     product = next((p for p in products if p["id"] == product_id), None)
     if not product:
         return f"No product found with ID {product_id}. Search for the product first to find the correct ID."
     
-    cart = load_json(CART_FILE, [])
-    existing_item = next((item for item in cart if item["id"] == product_id), None)
+    rules = load_json(RULES_FILE, {"max_budget_nok": None, "avoid_allergens": []})
     
+    # Guardrail 1: Allergen check
+    blocked_allergens = set(rules.get("avoid_allergens", []))
+    product_allergens = {a.lower() for a in product.get("allergens", [])}
+    conflict = blocked_allergens.intersection(product_allergens)
+    if conflict:
+        return f"BLOCKED BY GUARDRAIL: '{product['name']}' contains restricted allergen(s): {', '.join(conflict)}. Find a safe alternative."
+    
+    # Guardrail 2: Budget check
+    cart = load_json(CART_FILE, [])
+    current_total = sum(item["subtotal"] for item in cart)
+    added_cost = round(product["price"] * quantity, 2)
+    max_budget = rules.get("max_budget_nok")
+    if max_budget is not None and (current_total + added_cost) > max_budget:
+        remaining = round(max_budget - current_total, 2)
+        return f"BLOCKED BY GUARDRAIL: Adding {quantity}x '{product['name']}' ({added_cost} NOK) exceeds the max budget of {max_budget} NOK (remaining budget: {remaining} NOK)."
+    
+    existing_item = next((item for item in cart if item["id"] == product_id), None)
     if existing_item:
         existing_item["quantity"] += quantity
         existing_item["subtotal"] = round(product["price"] * existing_item["quantity"], 2)
@@ -52,17 +85,24 @@ def add_to_cart(product_id: str, quantity: int = 1) -> str:
         "id": product["id"],
         "product": product["name"],
         "quantity": quantity,
-        "subtotal": round(product["price"] * quantity, 2)
+        "subtotal": added_cost
     })
     save_json(CART_FILE, cart)
-    return f"Added {quantity}x {product['name']} to the cart."
+    return f"Added {quantity}x {product['name']} ({added_cost} NOK) to the cart."
 
 @mcp.tool()
 def get_cart() -> dict:
-    """View all items currently in the shopping cart and the total price."""
+    """View all items currently in the shopping cart, total price, and remaining budget."""
     cart = load_json(CART_FILE, [])
-    total = sum(item["subtotal"] for item in cart)
-    return {"items": cart, "total_price": round(total, 2)}
+    rules = load_json(RULES_FILE, {"max_budget_nok": None, "avoid_allergens": []})
+    total = round(sum(item["subtotal"] for item in cart), 2)
+    max_budget = rules.get("max_budget_nok")
+    return {
+        "items": cart,
+        "total_price": total,
+        "max_budget_nok": max_budget,
+        "remaining_budget": round(max_budget - total, 2) if max_budget is not None else None
+    }
 
 @mcp.tool()
 def checkout() -> str:
@@ -74,7 +114,6 @@ def checkout() -> str:
     total = round(sum(item["subtotal"] for item in cart), 2)
     items_summary = ", ".join(f"{item['quantity']}x {item['product']}" for item in cart)
     
-    # Save completed order to persistent purchase history
     orders = load_json(ORDERS_FILE, [])
     orders.append({
         "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
@@ -83,7 +122,6 @@ def checkout() -> str:
     })
     save_json(ORDERS_FILE, orders)
     
-    # Clear the persistent cart
     save_json(CART_FILE, [])
     return f"Order confirmed! Paid {total} NOK for: {items_summary}. Order saved to history and cart is now empty."
 

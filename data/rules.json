@@ -1,0 +1,6 @@
+{
+  "max_budget_nok": 60.0,
+  "avoid_allergens": [
+    "milk"
+  ]
+}
