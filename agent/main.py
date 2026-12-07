@@ -68,7 +68,9 @@ async def run_chat():
                     uri_str = str(r.uri)
                     res_data = await session.read_resource(r.uri)
                     content_text = "\n".join(
-                        item.text for item in res_data.contents if hasattr(item, "text")
+                        item_text
+                        for item in res_data.contents
+                        if isinstance((item_text := getattr(item, "text", None)), str)
                     )
                     if content_text:
                         resources_text.append(f"[Resource: {uri_str} ({server_name})]\n{content_text}")
