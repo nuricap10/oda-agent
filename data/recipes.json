@@ -1,0 +1,20 @@
+[
+  {
+    "name": "pancakes",
+    "title": "Simple Pancakes",
+    "ingredients": ["milk", "eggs", "flour", "butter"],
+    "suggested_product_ids": ["101", "102", "103", "104"]
+  },
+  {
+    "name": "spaghetti bolognese",
+    "title": "Spaghetti Bolognese",
+    "ingredients": ["spaghetti", "minced meat", "crushed tomatoes", "onion", "garlic"],
+    "suggested_product_ids": ["111", "107", "108", "113", "112"]
+  },
+  {
+    "name": "taco night",
+    "title": "Quick Taco Night",
+    "ingredients": ["taco shells", "minced meat", "cheese", "sour cream"],
+    "suggested_product_ids": ["115", "107", "106", "114"]
+  }
+]

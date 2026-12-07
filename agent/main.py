@@ -40,8 +40,10 @@ async def run_chat():
     async with AsyncExitStack() as stack:
         tools = []
         tool_to_session = {}
+        prompts_map = {}
+        resources_text = []
 
-        # Start and connect to all MCP servers
+        # Start and connect to all MCP servers and discover tools, resources, and prompts
         for server_name, script_path in MCP_SERVERS.items():
             params = StdioServerParameters(command=sys.executable, args=[script_path])
             read, write = await stack.enter_async_context(stdio_client(params))
@@ -60,11 +62,38 @@ async def run_chat():
                     },
                 })
 
+            try:
+                mcp_resources = await session.list_resources()
+                for r in mcp_resources.resources:
+                    uri_str = str(r.uri)
+                    res_data = await session.read_resource(r.uri)
+                    content_text = "\n".join(
+                        item.text for item in res_data.contents if hasattr(item, "text")
+                    )
+                    if content_text:
+                        resources_text.append(f"[Resource: {uri_str} ({server_name})]\n{content_text}")
+            except Exception:
+                pass
+
+            try:
+                mcp_prompts = await session.list_prompts()
+                for p in mcp_prompts.prompts:
+                    prompts_map[p.name] = (server_name, session)
+            except Exception:
+                pass
+
+        full_system_prompt = SYSTEM_PROMPT
+        if resources_text:
+            full_system_prompt += "\n\nAvailable MCP Resources:\n" + "\n\n".join(resources_text)
+
         messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": full_system_prompt},
         ]
 
         print(f"Connected to {len(MCP_SERVERS)} MCP servers ({', '.join(MCP_SERVERS.keys())}).")
+        print(f"Loaded {len(resources_text)} resource(s) and {len(prompts_map)} prompt template(s).")
+        if "plan_recipe_shopping" in prompts_map:
+            print("Tip: Type '/recipe pancakes' to trigger the MCP server prompt template.")
         print("Oda Agent is ready! Type 'exit' to quit.\n")
 
         while True:
@@ -75,6 +104,23 @@ async def run_chat():
 
             if not user_message.strip():
                 continue
+
+            # Support slash command /recipe <name> using the MCP prompt template
+            if user_message.strip().startswith("/recipe "):
+                recipe_query = user_message.strip()[len("/recipe "):].strip()
+                if "plan_recipe_shopping" in prompts_map:
+                    srv_name, prompt_session = prompts_map["plan_recipe_shopping"]
+                    print(f"  [MCP Prompt <- {srv_name}] plan_recipe_shopping(recipe_name='{recipe_query}')")
+                    prompt_result = await prompt_session.get_prompt(
+                        "plan_recipe_shopping",
+                        arguments={"recipe_name": recipe_query},
+                    )
+                    rendered_texts = [
+                        m.content.text
+                        for m in prompt_result.messages
+                        if hasattr(m.content, "text")
+                    ]
+                    user_message = "\n".join(rendered_texts) if rendered_texts else user_message
 
             messages.append({"role": "user", "content": user_message})
             messages = trim_messages(messages)
